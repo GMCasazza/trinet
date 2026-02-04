@@ -1,0 +1,41 @@
+# Azure Container Apps with Node.js 22 and TypeScript support
+FROM node:22-alpine
+
+# Install security updates
+RUN apk update && apk upgrade && apk add --no-cache \
+    ca-certificates \
+    curl
+
+# Create non-root user for security
+RUN addgroup -g 1001 -S nodejs && \
+    adduser -S trinet -u 1001 -G nodejs
+
+# Set the working directory
+WORKDIR /app
+
+# Copy package files for dependency installation
+COPY package*.json ./
+COPY tsconfig.json ./
+
+# Install all dependencies (including tsx for TypeScript runtime)
+RUN npm ci --only=production && npm cache clean --force
+
+# Copy source code
+COPY index.ts ./
+COPY lib ./lib
+COPY services ./services  
+COPY types ./types
+
+# Change ownership to non-root user
+RUN chown -R trinet:nodejs /app
+
+# Switch to non-root user
+USER trinet
+
+# Set environment variables for better performance
+ENV NODE_ENV=production \
+    DEBUG=true
+
+# Container will run the main application directly
+# KEDA will start/stop the container based on cron schedule
+CMD ["npx", "tsx", "index.ts"]

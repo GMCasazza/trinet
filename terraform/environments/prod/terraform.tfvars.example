@@ -1,0 +1,39 @@
+# Production Environment Configuration
+# Copy this file to terraform.tfvars and configure your specific values
+
+aws_region    = "us-east-1"
+project_name  = "trinet"
+image_tag     = "latest"
+
+# Lambda configuration
+lambda_timeout     = 900  # 15 minutes for production
+lambda_memory_size = 1024 # Full memory for production
+
+# Environment variables for production
+lambda_environment_variables = {
+  "ENVIRONMENT" = "production"
+  "LOG_LEVEL"   = "info"
+  # Add your specific environment variables here
+  # "TRINET_API_URL" = "https://api.trinet.com"
+  # "DATABASE_URL"   = "your-prod-database-url"
+}
+
+# CloudWatch log retention (longer for production)
+log_retention_days = 30
+
+# VPC Configuration (if needed)
+enable_vpc_config = false
+# subnet_ids         = ["subnet-xxxxxxxxx", "subnet-yyyyyyyyy"]
+# security_group_ids = ["sg-xxxxxxxxx"]
+
+# Scheduled execution (typically enabled in production)
+enable_scheduled_execution = true
+schedule_expression        = "cron(0 22 * * ? *)" # Daily at 6 PM EST (22:00 UTC)
+
+# Tags
+tags = {
+  Project     = "trinet"
+  Environment = "production"
+  ManagedBy   = "terraform"
+  Team        = "your-team"
+}

@@ -1,0 +1,31 @@
+# Copy this file to terraform.tfvars and customize as needed
+
+aws_region           = "us-east-1"
+project_name         = "trinet"
+ecr_repository_name  = "trinet"
+image_tag           = "latest"
+
+lambda_timeout      = 900    # 15 minutes
+lambda_memory_size  = 1024   # 1 GB
+
+# Environment variables for the Lambda function
+lambda_environment_variables = {
+  NODE_ENV = "production"
+  # Add other environment variables as needed
+  # AZURE_CLIENT_ID = "your-client-id"
+  # AZURE_CLIENT_SECRET will be managed via AWS Secrets Manager
+}
+
+log_retention_days = 14
+
+# VPC Configuration (optional)
+enable_vpc_config = false
+# subnet_ids = ["subnet-12345", "subnet-67890"]
+# security_group_ids = ["sg-12345"]
+
+tags = {
+  Project     = "trinet"
+  Environment = "production"
+  ManagedBy   = "terraform"
+  Owner       = "your-team"
+}

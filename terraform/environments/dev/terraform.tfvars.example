@@ -1,0 +1,39 @@
+# Development Environment Configuration
+# Copy this file to terraform.tfvars and configure your specific values
+
+aws_region    = "us-east-1"
+project_name  = "trinet"
+image_tag     = "dev-latest"
+
+# Lambda configuration
+lambda_timeout     = 900  # 15 minutes for dev
+lambda_memory_size = 1024 # Full memory for dev
+
+# Environment variables for development
+lambda_environment_variables = {
+  "ENVIRONMENT" = "development"
+  "LOG_LEVEL"   = "debug"
+  # Add your specific environment variables here
+  # "TRINET_API_URL" = "https://api-dev.trinet.com"
+  # "DATABASE_URL"   = "your-dev-database-url"
+}
+
+# CloudWatch log retention (shorter for dev)
+log_retention_days = 7
+
+# VPC Configuration (if needed)
+enable_vpc_config = false
+# subnet_ids         = ["subnet-xxxxxxxxx", "subnet-yyyyyyyyy"]
+# security_group_ids = ["sg-xxxxxxxxx"]
+
+# Scheduled execution (typically disabled in dev)
+enable_scheduled_execution = false
+schedule_expression        = "rate(1 hour)"
+
+# Tags
+tags = {
+  Project     = "trinet"
+  Environment = "development"
+  ManagedBy   = "terraform"
+  Team        = "your-team"
+}

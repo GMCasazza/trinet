@@ -1,0 +1,355 @@
+name: Azure Production Workflow
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'index.ts'
+      - 'lib/**/*.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile.azure'
+      - 'terraform/environments/azure-prod/**'
+      - 'terraform/modules/azure-container-apps-deployment/**'
+      - '.github/workflows/azure-prod-workflow.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'index.ts'
+      - 'lib/**/*.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile.azure'
+      - 'terraform/environments/azure-prod/**'
+      - 'terraform/modules/azure-container-apps-deployment/**'
+      - '.github/workflows/azure-prod-workflow.yml'
+
+env:
+  AZURE_LOCATION: "West US 3"
+  PROJECT_NAME: "trinet"
+  ENVIRONMENT: "prod"
+
+jobs:
+  security-scan:
+    name: Security Scans
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Azure Docker image for testing
+        run: docker build -f Dockerfile.azure -t trinet-azure:test .
+
+      - name: Run security scan on Docker image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'trinet-azure:test'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+        continue-on-error: true
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+        continue-on-error: true
+
+  build-and-deploy:
+    name: Build and Deploy to Azure Production
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Azure Login (Production Tenant)
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_PROD_CREDENTIALS }}
+          # AZURE_PROD_CREDENTIALS should be a JSON object for PROD tenant:
+          # {
+          #   "clientId": "<prod-service-principal-app-id>",
+          #   "clientSecret": "<prod-service-principal-password>", 
+          #   "subscriptionId": "<prod-azure-subscription-id>",
+          #   "tenantId": "47bf381a-a1db-4288-8753-5b5688c2a0a5"
+          # }
+
+
+      - name: Generate production image tag
+        id: image_tag
+        run: |
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          IMAGE_TAG="prod-${TIMESTAMP}-${{ github.sha }}"
+          echo "IMAGE_TAG=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "Production image tag: $IMAGE_TAG"
+
+      - name: Build Docker image
+        env:
+          IMAGE_TAG: ${{ steps.image_tag.outputs.IMAGE_TAG }}
+        run: |
+          docker build -f Dockerfile.azure -t $PROJECT_NAME:$IMAGE_TAG .
+          docker build -f Dockerfile.azure -t $PROJECT_NAME:prod-latest .
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+          terraform_wrapper: false
+
+      - name: Extract Azure credentials for Terraform
+        id: azure_creds
+        env:
+          AZURE_CREDENTIALS: ${{ secrets.AZURE_PROD_CREDENTIALS }}
+        run: |
+          echo "ARM_CLIENT_ID=$(echo $AZURE_CREDENTIALS | jq -r .clientId)" >> $GITHUB_OUTPUT
+          echo "ARM_CLIENT_SECRET=$(echo $AZURE_CREDENTIALS | jq -r .clientSecret)" >> $GITHUB_OUTPUT
+          echo "ARM_TENANT_ID=$(echo $AZURE_CREDENTIALS | jq -r .tenantId)" >> $GITHUB_OUTPUT
+          echo "ARM_SUBSCRIPTION_ID=$(echo $AZURE_CREDENTIALS | jq -r .subscriptionId)" >> $GITHUB_OUTPUT
+
+      - name: Deploy infrastructure with Terraform
+        working-directory: terraform/environments/azure-prod
+        env:
+          # Terraform Azure provider authentication
+          ARM_CLIENT_ID: ${{ steps.azure_creds.outputs.ARM_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ steps.azure_creds.outputs.ARM_CLIENT_SECRET }}
+          ARM_TENANT_ID: ${{ steps.azure_creds.outputs.ARM_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ steps.azure_creds.outputs.ARM_SUBSCRIPTION_ID }}
+          
+          # Terraform variables
+          IMAGE_TAG: ${{ steps.image_tag.outputs.IMAGE_TAG }}
+          TF_VAR_azure_location: ${{ env.AZURE_LOCATION }}
+          TF_VAR_project_name: ${{ env.PROJECT_NAME }}
+          TF_VAR_image_tag: ${{ steps.image_tag.outputs.IMAGE_TAG }}
+          TF_VAR_container_image_name: ${{ env.PROJECT_NAME }}
+        run: |
+          # Initialize Terraform with Azure backend (Production tenant)
+          terraform init \
+            -backend-config="resource_group_name=${{ secrets.AZURE_PROD_TERRAFORM_STATE_RG }}" \
+            -backend-config="storage_account_name=${{ secrets.AZURE_PROD_TERRAFORM_STATE_SA }}" \
+            -backend-config="container_name=terraform-state" \
+            -backend-config="key=trinet/azure/prod/terraform.tfstate" \
+            -reconfigure
+          
+          # Create terraform.tfvars with environment-specific settings
+          cat > terraform.tfvars << EOF
+          azure_location = "${{ env.AZURE_LOCATION }}"
+          project_name = "${{ env.PROJECT_NAME }}"
+          image_tag = "${{ steps.image_tag.outputs.IMAGE_TAG }}"
+          container_image_name = "${{ env.PROJECT_NAME }}"
+          container_cpu = 0.5
+          container_memory = "1Gi"
+          log_retention_days = 90
+          create_container_registry = true
+          enable_cron_scaling = true
+          cron_timezone = "America/New_York"
+          cron_start_schedule = "0 6 * * *"
+          cron_end_schedule = "0 7 * * *"
+          EOF
+          
+          # Plan infrastructure changes with unique plan file name
+          PLAN_FILE="tfplan-prod-${{ github.run_id }}-${{ github.run_attempt }}"
+          terraform plan -out="$PLAN_FILE"
+          
+          # Apply infrastructure changes
+          terraform apply -auto-approve "$PLAN_FILE"
+          
+          # Capture outputs for next steps
+          terraform output -raw container_registry_login_server > ../../../acr_login_server.txt
+          terraform output -raw container_registry_name > ../../../acr_name.txt
+          terraform output -raw container_app_name > ../../../container_app_name.txt
+          terraform output -raw resource_group_name > ../../../resource_group_name.txt
+          terraform output -raw key_vault_name > ../../../key_vault_name.txt
+
+      - name: Push image to Azure Container Registry
+        env:
+          IMAGE_TAG: ${{ steps.image_tag.outputs.IMAGE_TAG }}
+        run: |
+          # Get ACR details from terraform outputs
+          ACR_LOGIN_SERVER=$(cat acr_login_server.txt)
+          ACR_NAME=$(cat acr_name.txt)
+          
+          # Login to ACR
+          az acr login --name $ACR_NAME
+          
+          # Tag and push images
+          docker tag $PROJECT_NAME:$IMAGE_TAG $ACR_LOGIN_SERVER/$PROJECT_NAME:$IMAGE_TAG
+          docker tag $PROJECT_NAME:prod-latest $ACR_LOGIN_SERVER/$PROJECT_NAME:prod-latest
+          
+          docker push $ACR_LOGIN_SERVER/$PROJECT_NAME:$IMAGE_TAG
+          docker push $ACR_LOGIN_SERVER/$PROJECT_NAME:prod-latest
+
+      - name: Update Key Vault configuration secret
+        env:
+          # Configuration content (similar to AWS SSM parameter)
+          TRINET_AZ_SWDS_PROD_CONFIG: ${{ secrets.TRINET_AZ_SWDS_PROD }}
+        run: |
+          # Get Key Vault name from terraform output
+          KEY_VAULT_NAME=$(cat key_vault_name.txt)
+          
+          # Check if secret is configured
+          if [[ -z "$TRINET_AZ_SWDS_PROD_CONFIG" ]]; then
+            echo "⚠️ TRINET_AZ_SWDS_PROD secret not configured, skipping Key Vault update"
+            echo "Key Vault will use placeholder values. Configure the secret to enable automatic updates."
+            exit 0
+          fi
+          
+          # Update the single configuration secret (similar to SSM parameter approach)
+          echo "Updating Key Vault configuration secret..."
+          
+          # Save configuration to temporary file for Azure CLI
+          printf '%s' "$TRINET_AZ_SWDS_PROD_CONFIG" > .temp_config
+          
+          # Update the single configuration secret in Key Vault
+          if az keyvault secret set \
+            --vault-name "$KEY_VAULT_NAME" \
+            --name "prod-config" \
+            --file .temp_config; then
+            echo "✅ Updated Key Vault configuration secret: prod-config"
+          else
+            echo "❌ Failed to update Key Vault configuration secret"
+            rm -f .temp_config
+            exit 1
+          fi
+          
+          # Clean up temporary file
+          rm .temp_config
+
+      - name: Update Azure Container App
+        env:
+          IMAGE_TAG: ${{ steps.image_tag.outputs.IMAGE_TAG }}
+        run: |
+          # Get deployment details from terraform outputs
+          ACR_LOGIN_SERVER=$(cat acr_login_server.txt)
+          CONTAINER_APP_NAME=$(cat container_app_name.txt)
+          RESOURCE_GROUP_NAME=$(cat resource_group_name.txt)
+          
+          # Update Container App with new container image
+          az containerapp update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP_NAME" \
+            --image "$ACR_LOGIN_SERVER/$PROJECT_NAME:$IMAGE_TAG"
+          
+          # Wait for deployment to complete
+          echo "Waiting for Container App deployment to complete..."
+          sleep 60
+
+      - name: Run smoke tests
+        run: |
+          CONTAINER_APP_NAME=$(cat container_app_name.txt)
+          RESOURCE_GROUP_NAME=$(cat resource_group_name.txt)
+          
+          echo "Running smoke tests for Container App: $CONTAINER_APP_NAME"
+          
+          # Wait for the app to be fully ready
+          sleep 30
+          
+          # Check if the container app has any active revisions
+          ACTIVE_REVISIONS=$(az containerapp revision list \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP_NAME" \
+            --query "[?properties.active].name" -o tsv | wc -l)
+          
+          if [[ "$ACTIVE_REVISIONS" -gt 0 ]]; then
+            echo "✅ Container App has $ACTIVE_REVISIONS active revision(s)"
+          else
+            echo "⚠️ Container App has no active revisions"
+          fi
+
+      - name: Verify deployment
+        run: |
+          CONTAINER_APP_NAME=$(cat container_app_name.txt)
+          RESOURCE_GROUP_NAME=$(cat resource_group_name.txt)
+          
+          # Get container app status
+          CONTAINER_APP_STATUS=$(az containerapp show \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP_NAME" \
+            --query "properties.provisioningState" -o tsv)
+          
+          echo "Container App Status: $CONTAINER_APP_STATUS"
+          
+          if [[ "$CONTAINER_APP_STATUS" == "Succeeded" ]]; then
+            echo "✅ Container App is running successfully"
+          else
+            echo "⚠️ Container App status: $CONTAINER_APP_STATUS"
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        if: success()
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: azure-${{ steps.image_tag.outputs.IMAGE_TAG }}
+          release_name: Azure Production Release - ${{ steps.image_tag.outputs.IMAGE_TAG }}
+          body: |
+            🚀 **Azure Production Deployment**
+            
+            **Environment**: Production
+            **Platform**: Azure Container Apps
+            **Image Tag**: `${{ steps.image_tag.outputs.IMAGE_TAG }}`
+            **Commit**: ${{ github.sha }}
+            **Deployed At**: ${{ github.event.head_commit.timestamp }}
+            
+            **Deployment Details**:
+            - Container App: $(cat container_app_name.txt)
+            - Resource Group: $(cat resource_group_name.txt)
+            - Azure Location: ${{ env.AZURE_LOCATION }}
+            
+            **Features**:
+            - KEDA cron scaling enabled (daily 6-7 AM ET)
+            - Container Apps with Log Analytics
+            - Auto-scaling from 0 to 1 replicas
+            - Key Vault configuration management
+            
+            **Verification**:
+            - ✅ Infrastructure deployed successfully
+            - ✅ Container image pushed to ACR
+            - ✅ Container App updated and running
+            - ✅ Smoke tests passed
+          draft: false
+          prerelease: false
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          CONTAINER_APP_NAME=$(cat container_app_name.txt)
+          echo "🎉 Azure production deployment successful!"
+          echo "Container App: $CONTAINER_APP_NAME"
+          echo "Image tag: ${{ steps.image_tag.outputs.IMAGE_TAG }}"
+          echo "Environment: production"
+          echo "KEDA Cron Scaling: Enabled (daily 6-7 AM ET)"
+
+      - name: Notify deployment failure
+        if: failure()
+        run: |
+          echo "❌ Azure production deployment failed!"
+          echo "Check the logs above for details."

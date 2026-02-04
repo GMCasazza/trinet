@@ -1,0 +1,80 @@
+#
+# GitLab CI/CD Pipeline Definitions
+# =================================
+# Reference: https://docs.gitlab.com/ee/ci/yaml/
+#
+# This manifest defines CI/CD stages and consists of several
+# extensible artifacts. Individual jobs are grouped together
+# in *-job.yml files. Environments are defined in the the env
+# file. Shared components are found in the templates file.
+#
+# STAGES:
+# -------
+#  * Build-test        Build jobs for test pipelines
+#  * Lint              Lints code and artifacts
+#  * Test              Test jobs for code quality
+#  * Build-lower       Build jobs for lower environments
+#  * Deploy-lower      Deployment jobs for lower environments
+#  * Build-stable      Build jobs for upper environments
+#  * Deploy            Deployment jobs for upper environments
+#  * Release           Semantic versioning and git tagging
+#
+# INCLUDES:
+# ---------
+#  * template: Security/SAST.gitlab-ci.yml  Defines Static Application Security Testing (SAST) jobs
+#  * .env.yml                               Defines environments and environment variables
+#  * .templates.yml                         Defines shared scripts, rules, building blocks, etc.
+#  * lint-jobs.yml                          Defines all test jobs
+#  * build-jobs.yml                         Defines all build jobs
+#  * deploy-jobs.yml                        Defines all deployment jobs
+#  * release-jobs.yml                       Defines all release jobs
+#
+# CONVENTIONS:
+# ------------
+#  * shared files or extensible artifact names begin with a period (.),
+#    for example: .gcloud-auth
+#  * all job names are kebab-case
+#  * all variables are defined in the .env.yml file, other than the GCP SA,
+#    which should be stored in GitLab environments and named $GCP_SERVICE_KEY
+#  * Existing environments are defined as follows ({gitlab-name} : {slug})
+#    - development : dev
+#    - testing     : test
+#    - staging     : stage
+#    - production  : prod
+#
+
+variables:
+  BASE_DIR: /usr/src/app
+  BASE_RUNNER_IMAGE: ${DOCKER_REPO_HOST}/codi-lite-321117/swds-codi-prod-gar/gke-tools:latest
+  CLOUD_RUN_JOB_NAME: zen-ad
+  DOCKER_REPO_HOST: us-docker.pkg.dev
+  DOCKER_REPO_HOST_REGION: us-west4-docker.pkg.dev
+  IMAGE_TAG_LATEST: ${DOCKER_REPO_HOST_REGION}/${GOOGLE_CLOUD_PROJECT}/${DOCKER_REPO}/zen-ad:latest
+  IMAGE_TAG_SHA: ${DOCKER_REPO_HOST_REGION}/${GOOGLE_CLOUD_PROJECT}/${DOCKER_REPO}/zen-ad:${CI_COMMIT_SHORT_SHA}
+  IMAGE_TAG_LOCAL_LATEST: ${DOCKER_REPO_HOST_REGION}/${GOOGLE_CLOUD_PROJECT}/${DOCKER_REPO}/zen-ad-local:latest
+  SAST_EXCLUDED_ANALYZERS: "eslint,phpcs-security-audit"
+  TEST_CONTAINER_NAME: zen-ad
+
+stages:
+  # - build-test
+  - lint
+  - build-lower
+  - test
+  - deploy-lower
+  - build-stable
+  - deploy
+  - release
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - /.gitlab/.env.yml
+  - /.gitlab/.templates.yml
+  - /.gitlab/test-jobs.yml
+  - /.gitlab/lint-jobs.yml
+  - /.gitlab/build-jobs.yml
+  - /.gitlab/deploy-jobs.yml
+  - /.gitlab/release-jobs.yml
+
+sast:
+  variables:
+    SAST_RUN_ANALYZER_TIMEOUT: 1h

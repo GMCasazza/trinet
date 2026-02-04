@@ -1,0 +1,156 @@
+name: AWS Development Workflow
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'lambda-handler.ts'
+      - 'index.ts'
+      - 'lib/**/*.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile.lambda'
+      - 'terraform/environments/dev/**'
+      - 'terraform/modules/lambda-deployment/**'
+      - '.github/workflows/aws-dev-workflow.yml'
+  push:
+    branches: [dev]
+    paths:
+      - 'lambda-handler.ts'
+      - 'index.ts'
+      - 'lib/**/*.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile.lambda'
+      - 'terraform/environments/dev/**'
+      - 'terraform/modules/lambda-deployment/**'
+      - '.github/workflows/aws-dev-workflow.yml'
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: trinet
+  LAMBDA_FUNCTION_NAME: dev-trinet-processor
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy to AWS Dev Lambda
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: dev-${{ github.sha }}
+        run: |
+          docker build -f Dockerfile.lambda -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:dev-latest
+
+      - name: Push image to Amazon ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: dev-${{ github.sha }}
+        run: |
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:dev-latest
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Deploy infrastructure with Terraform
+        working-directory: terraform/environments/dev
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: dev-${{ github.sha }}
+        run: |
+          # Initialize Terraform
+          terraform init
+          
+          # Create terraform.tfvars with environment-specific settings
+          cat > terraform.tfvars << EOF
+          aws_region    = "${{ env.AWS_REGION }}"
+          project_name  = "trinet"
+          image_tag     = "$IMAGE_TAG"
+          ecr_repository_name = "$ECR_REPOSITORY"
+          EOF
+          
+          # Plan infrastructure changes with unique plan file name
+          PLAN_FILE="tfplan-aws-dev-${{ github.run_id }}-${{ github.run_attempt }}"
+          terraform plan -out="$PLAN_FILE"
+          
+          # Apply infrastructure changes
+          terraform apply -auto-approve "$PLAN_FILE"
+          
+          # Capture SSM parameter name for next step
+          terraform output -raw ssm_parameter_name > ../../../ssm_parameter_name.txt
+
+      - name: Update SSM Parameter with configuration
+        run: |
+          # Get the SSM parameter name from terraform output
+          SSM_PARAMETER_NAME=$(cat ssm_parameter_name.txt)
+          
+          # Update SSM parameter with TRINET_AWS_SLATE_DEV configuration
+          aws ssm put-parameter \
+            --name "$SSM_PARAMETER_NAME" \
+            --description "AWS Slate development environment configuration for trinet" \
+            --value "${{ secrets.TRINET_AWS_SLATE_DEV }}" \
+            --type "SecureString" \
+            --overwrite
+          
+          echo "Updated SSM parameter: $SSM_PARAMETER_NAME"
+
+      - name: Update Lambda function
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: dev-${{ github.sha }}
+        run: |
+          # Update Lambda function with new image
+          aws lambda update-function-code \
+            --function-name $LAMBDA_FUNCTION_NAME \
+            --image-uri $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+          # Wait for update to complete
+          aws lambda wait function-updated \
+            --function-name $LAMBDA_FUNCTION_NAME
+
+      - name: Verify deployment
+        run: |
+          # Get function configuration to verify deployment
+          aws lambda get-function-configuration \
+            --function-name $LAMBDA_FUNCTION_NAME \
+            --query 'CodeSha256' \
+            --output text
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "✅ AWS development deployment successful!"
+          echo "Lambda function: $LAMBDA_FUNCTION_NAME"
+          echo "Image tag: dev-${{ github.sha }}"
+
+      - name: Notify deployment failure
+        if: failure()
+        run: |
+          echo "❌ AWS development deployment failed!"
+          echo "Check the logs above for details."
