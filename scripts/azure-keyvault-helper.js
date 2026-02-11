@@ -132,6 +132,8 @@ const SECRET_MAPPINGS = [
     
     // Optional Configuration
     { name: 'disable-notifications', envVar: 'DISABLE_NOTIFICATIONS', required: false },
+    { name: 'disable-new-user-creation', envVar: 'DISABLE_NEW_USER_CREATION', required: false },
+    { name: 'disable-user-lifecycle', envVar: 'DISABLE_USER_LIFECYCLE', required: false },
     { name: 'test-to-email-address', envVar: 'TEST_TO_EMAIL_ADDRESS', required: false },
     { name: 'aad-endpoint', envVar: 'AAD_ENDPOINT', required: false },
     { name: 'graph-endpoint', envVar: 'GRAPH_ENDPOINT', required: false }

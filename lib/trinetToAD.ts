@@ -86,10 +86,11 @@ const modifyUserIfUpdated = async (trinetUser: TrinetADEmployee, adUser: ADUser)
   logger('comparing trinet user to AD...');
 
   const { employeeId: trinetEmployeeId, displayName: trinetDisplayName, companyName: trinetCompanyName, givenName: trinetGivenName, surname: trinetSurname, department: trinetDepartment, jobTitle: trinetJobTitle } = trinetUser;
-  const { displayName, companyName, givenName, surname, department, jobTitle, userPrincipalName } = adUser;
+  const { employeeId, displayName, companyName, givenName, surname, department, jobTitle, userPrincipalName } = adUser;
 
   // // logger(display_name, displayName, zenUser);
-  if (trinetDisplayName !== displayName ||
+  if (trinetEmployeeId !== employeeId ||
+    trinetDisplayName !== displayName ||
     givenName !== trinetGivenName ||
     surname !== trinetSurname ||
     // generated_email !== mailNickname ||
@@ -230,12 +231,18 @@ export const parseTrinetUsers = async (trinetUsers: TrinetADEmployee[], adUsers:
 
       const adUser: ADUser = adUsers[adUserIndex]; // active directory user
 
-      const disabledEmployee = await disableUserIfTerminated(trinetUser, adUser, isTerminated);
-      const enabledEmployee = await enableUserIfOnboarding(trinetUser, adUser, isTerminated);
-      const modifiedEmployee = await modifyUserIfUpdated(trinetUser, adUser);
+      // Only perform enable/disable operations if lifecycle management is not disabled
+      if (process.env.DISABLE_USER_LIFECYCLE !== 'true') {
+        const disabledEmployee = await disableUserIfTerminated(trinetUser, adUser, isTerminated);
+        const enabledEmployee = await enableUserIfOnboarding(trinetUser, adUser, isTerminated);
 
-      if (disabledEmployee) { terminatedEmployees.push(disabledEmployee); }
-      if (enabledEmployee) { enabledEmployees.push(enabledEmployee); }
+        if (disabledEmployee) { terminatedEmployees.push(disabledEmployee); }
+        if (enabledEmployee) { enabledEmployees.push(enabledEmployee); }
+      } else {
+        logger(`Employee ID: ${trinetUser.employeeId} - User lifecycle management disabled, skipping enable/disable operations...`);
+      }
+
+      const modifiedEmployee = await modifyUserIfUpdated(trinetUser, adUser);
       if (modifiedEmployee) { modifiedEmployees.push(modifiedEmployee); }
     } else {
       if (!isTerminated) {
